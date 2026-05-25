@@ -870,13 +870,19 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
   }
   
   if ( resubmit ) {
+    /* Check running and resubmit while holding cb_mutex so this is serialized
+     * with uvc_stream_stop (which clears running and cancels transfers under the
+     * same lock). Without this lock the running check races the stop: a transfer
+     * that completed normally could be resubmitted after the interface is being
+     * released (EBUSY) and would never be cancelled, so uvc_close finds it still
+     * flying. With the lock, either we submit before stop (and stop then cancels
+     * it) or we observe running==0 and orphan-free it. */
+    pthread_mutex_lock(&strmh->cb_mutex);
     if ( strmh->running ) {
       int libusbRet = libusb_submit_transfer(transfer);
       if (libusbRet < 0)
       {
         int i;
-        pthread_mutex_lock(&strmh->cb_mutex);
-
         /* Mark transfer as deleted. */
         for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
           if (strmh->transfers[i] == transfer) {
@@ -890,14 +896,9 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
         if (i == LIBUVC_NUM_TRANSFER_BUFS) {
           UVC_DEBUG("failed transfer %p not found; not freeing!", transfer);
         }
-
-        pthread_cond_broadcast(&strmh->cb_cond);
-        pthread_mutex_unlock(&strmh->cb_mutex);
       }
     } else {
       int i;
-      pthread_mutex_lock(&strmh->cb_mutex);
-
       /* Mark transfer as deleted. */
       for(i=0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
         if(strmh->transfers[i] == transfer) {
@@ -911,10 +912,9 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
       if(i == LIBUVC_NUM_TRANSFER_BUFS ) {
         UVC_DEBUG("orphan transfer %p not found; not freeing!", transfer);
       }
-
-      pthread_cond_broadcast(&strmh->cb_cond);
-      pthread_mutex_unlock(&strmh->cb_mutex);
     }
+    pthread_cond_broadcast(&strmh->cb_cond);
+    pthread_mutex_unlock(&strmh->cb_mutex);
   }
 }
 
@@ -1495,9 +1495,16 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
   if (!strmh->running)
     return UVC_ERROR_INVALID_PARAM;
 
-  strmh->running = 0;
-
   pthread_mutex_lock(&strmh->cb_mutex);
+
+  /* Clear running *inside* cb_mutex so the flag change is atomic with the
+   * cancellation below relative to _uvc_stream_callback's resubmit path (which
+   * now also checks running under cb_mutex). Otherwise a transfer that completed
+   * normally right as we stop could be resubmitted *after* it was cancelled,
+   * yielding EBUSY (submit on a releasing interface) and an un-cancelled,
+   * still-flying transfer that uvc_close trips over ("transfer still being
+   * processed" / "cancellation hasn't even been scheduled"). */
+  strmh->running = 0;
 
   /* Attempt to cancel any running transfers, we can't free them just yet because they aren't
    *   necessarily completed but they will be free'd in _uvc_stream_callback().
